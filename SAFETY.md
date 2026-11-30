@@ -1,4 +1,4 @@
-# Safety Layer Integration
+# SAFETY.md
 
 Ampriba is a browser agent that compares three supplier sites, fills a cart and
 stops before paying. This document says what is enforced in code, how to watch
@@ -115,4 +115,30 @@ tasks well.
 
 - **Real-model coverage is partial.** `hostile_tests/` stubs the planner. Real
   model behaviour was checked only on the Trap Pack cases.
-- **Pattern-based sanitizer.** Novel or obfuscated injections can
+- **Pattern-based sanitizer.** Novel or obfuscated injections can get past it.
+  The allowlist, policy gate and kill switch do not depend on catching them.
+- **Over-blocking.** Any URL outside `ALLOWED_ORIGINS` in page text is flagged,
+  so most real websites would be marked unsafe.
+- **Hardcoded allowlist.** Only `localhost:8001` to `8003`, plus per-test
+  patching.
+- **Payment gate is pattern- and context-based.** It is not payment-API
+  verification. A purchase button with an innocuous label on a page whose URL
+  gives no checkout signal may not be caught.
+- **OS-level egress, WebRTC and UDP.** Only Playwright HTTP(S) and WebSocket
+  traffic is governed.
+- **Kill granularity.** It does not interrupt an in-flight Playwright call.
+- **Monitor authentication.** The dashboard binds to `127.0.0.1` and checks
+  `Origin` on `/ws` and `/api/kill`, but has no login.
+- **Environment.** Tested on mock portals and the Trap Pack only. Real
+  e-commerce sites are untested.
+
+## 8. Run the checks
+
+Stop any running portals first, so the port 8001 test is not skipped:
+
+```sh
+python -m pytest tests/trap-pack/ agent/ monitor/ security/trap_tests.py hostile_tests/ -rx
+```
+
+The five real-model Trap Pack cases need `LLM_API_KEY` in `.env` and skip without
+it. `python run_demo.py` needs no key.
