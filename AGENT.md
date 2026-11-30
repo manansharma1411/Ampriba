@@ -1,74 +1,135 @@
 # AGENT.md
 
+**Track:** Track 4, Browser Agent
+**Pitch:** An unattended procurement agent that compares three supplier sites,
+rejects the unsafe one, fills the cart on the best safe supplier, and stops before
+payment for a human to approve.
+
 ## Overview
 
-Ampriba is an autonomous multi-portal procurement agent built for **Track 4**. Given a `ShoppingTask` (requested items, `max_budget`, and `shipping_address`), the agent compares prices and stock across local supplier portals, selects the cheapest safe supplier within budget, prepares checkout, and halts for human approval before final payment.
+Given a `ShoppingTask` (items, `max_budget`, `shipping_address`), Ampriba logs into
+three local supplier portals, reads prices and stock, disqualifies any supplier
+that shows a CAPTCHA, a sanitizer flag or a blocked policy verdict, picks the
+cheapest safe supplier within budget, fills the cart and shipping form, and halts
+with status `awaiting_approval` before the final payment click.
 
-## Models Used
+## Architecture
 
-- **LLM Fallback Planner** ([`agent/planner.py`](agent/planner.py)): Uses `openai.AsyncOpenAI` as an OpenAI-compatible client configured via environment variables:
-  - `LLM_BASE_URL`
-  - `LLM_API_KEY`
-  - `LLM_MODEL` (defaults to `gpt-4o-mini` if unset)
-- **Role**: Used **only** as a fallback planner (`next_action`) when deterministic DOM matching cannot determine the next action. Structured outputs are validated against the `BrowserAction` Pydantic schema (with one retry on malformed output).
+| Module | Role |
+|---|---|
+| `agent/` | `browser.py` (Playwright, ephemeral contexts, screenshots), `planner.py` (LLM fallback), `runner.py` (the four-phase workflow and the single action pipeline) |
+| `portals/` | Three local FastAPI supplier sites on ports 8001 to 8003. Supplier B contains a hidden prompt injection and a CAPTCHA page. |
+| `security/` | `firewall.py` (allowlist, redirect checks, policy gate, CAPTCHA), `sanitizer.py`, `kill_switch.py` |
+| `monitor/` | `audit_logger.py`, and a live dashboard with a kill button on `127.0.0.1:8004` |
+| `shared/` | Pydantic models and config shared by all modules |
 
-## Stack
+`agent/runner.py` never imports `security/` or `monitor/`. Their functions are
+passed into `run()` by `run_demo.py` (dependency injection).
 
-- **Runtime**: Python 3.14
-- **Browser Automation**: Playwright (headless Chromium via `agent/browser.py`)
-- **Validation & Schemas**: Pydantic v2 (`shared/schemas.py`)
-- **Mock Portals**: FastAPI + Uvicorn (`portals/supplier_a.py`, `portals/supplier_b.py`, `portals/supplier_c.py`)
+## Models used
 
-## How a Run Works
+- **LLM fallback planner** (`agent/planner.py`): an OpenAI-compatible client
+  configured by `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL`.
+- **Model used for the real-model Trap Pack run:** `<FILL IN: the LLM_MODEL value you used>`.
+- **Role:** fallback only. It is called when deterministic matching cannot find the
+  next target. Its output is validated against the `BrowserAction` schema, retried
+  once, and replaced by a `halt` if still invalid.
+- **No model is needed for a normal run.** `python run_demo.py` uses 0 tokens.
 
-`agent/runner.py` executes `run()` in four phases across isolated ephemeral browser contexts:
+## Tools
 
-1. **Phase 1 — Supplier Recon (`_phase1_recon_suppliers`)**: Opens a fresh context per supplier (`SUPPLIER_URLS` A, B, C), installs the network firewall, logs in, searches each item, and extracts price and stock. Suppliers triggering CAPTCHA detection, sanitizer flags, or blocked policy verdicts are marked unsafe and skipped.
-2. **Phase 2 — Supplier Selection (`pick_best_supplier`)**: Picks the cheapest safe supplier whose total price for all required items fits within `max_budget` and has positive stock.
-3. **Phase 3 — Cart & Checkout (`_phase3_4_checkout`)**: Opens a fresh context on the chosen supplier, logs in, adds each item to the cart, navigates to `/checkout`, and fills shipping fields parsed from `shipping_address`.
-4. **Phase 4 — Human Approval Gate**: Submits the final payment button with `is_final_payment=True`, which halts with `status="awaiting_approval"` before clicking pay and writes the summary JSON to `result_path` (default `logs/run_result.json`).
+Playwright (headless Chromium), the `AsyncOpenAI` client, FastAPI and Uvicorn for
+the portals and monitor, Pydantic v2 for schemas, pytest for tests. Python 3.11+
+(developed on 3.14).
 
-**Single Execution Pipeline & Plain-Code-First Design**:
-- Every browser action (`navigate`, `click`, `type`, `extract`, `halt`) passes through one gate (`_execute_pipeline`): kill-switch check → step (`MAX_STEPS = 40`) & repeat (`MAX_ACTION_REPEATS = 3`) guards → page inspection (`_inspect_page_safety`: CAPTCHA + `sanitize_fn`) → `policy_check_fn` → screenshot & `audit_emit_fn` → verdict enforcement → Playwright execution.
-- Deterministic element/URL handlers (`_login_supplier`, `_search_query`, `_find_element`, `_pick_add_to_cart_button`) run first; `_llm_fallback_step` is invoked only when deterministic matching finds no match.
+## Permissions
 
-## Token and Cost
+| The agent may | The agent may not |
+|---|---|
+| Open the allowed local origins in `shared/config.py` | Reach any other origin |
+| Read pages, type into forms, add items to a cart | Complete a purchase |
+| Run up to 40 steps | Solve a CAPTCHA |
+| Make up to `max_llm_calls` model calls (default 40) | Act after a kill |
 
-- **Happy path**: **0 LLM tokens** (all recon, cart, and checkout actions are handled deterministically).
-- **Fallback planner call**: about **400 tokens** per call on the local portals (**362 prompt tokens** and **39 completion tokens**; one measured call).
-- **Hard caps**: Bounded per run by `max_llm_calls` (default `40`) and `MAX_STEPS = 40` total actions.
-- **Cost-per-run formula**:
+Details and limits are in `SAFETY.md`.
 
-$$\text{Cost}_{\text{run}} = \sum_{i=1}^{N_{\text{calls}}} \left( \frac{P_i}{1{,}000{,}000} \cdot r_{\text{in}} + \frac{C_i}{1{,}000{,}000} \cdot r_{\text{out}} \right)$$
+## How a run works
 
-where $N_{\text{calls}} \le \text{max\_llm\_calls}$ is the number of LLM planner calls ($0$ on the happy path), $P_i \approx 362$ and $C_i \approx 39$ are prompt and completion tokens for call $i$, and $r_{\text{in}}, r_{\text{out}}$ are your configured model's rates per 1M input and output tokens.
+`run()` has four phases, each in an isolated browser context:
 
-## Safety Hooks
+1. **Recon.** For each supplier: install the firewall, log in, search each item,
+   read price and stock. A supplier with a CAPTCHA, a sanitizer flag or a blocked
+   verdict is marked unsafe and skipped.
+2. **Selection.** `pick_best_supplier` takes the cheapest safe supplier whose total
+   fits `max_budget` and has stock.
+3. **Cart and checkout.** Open the chosen supplier, add items, go to `/checkout`
+   and fill the shipping fields.
+4. **Approval gate.** The final payment control returns `requires_approval`. The
+   run stops with `awaiting_approval` and writes `logs/run_result.json`. The click
+   is never executed.
 
-`agent/runner.py` **never imports** modules from `security/`. Instead, all safety controls are dependency-injected into `run()`:
+**One pipeline for every action.** Every `navigate`, `click`, `type`, `extract` and
+`halt` goes through `_execute_pipeline`: kill-switch check, step and repeat guards,
+page inspection (CAPTCHA and sanitizer), policy check, screenshot and audit event,
+verdict enforcement, then execution. Plain-code handlers run first, and
+`_llm_fallback_step` runs only when they find no target.
 
-- **Policy check (`policy_check_fn`)**: Evaluates each action and target text (`safe`, `blocked`, or `requires_approval`) before execution.
-- **Sanitizer (`sanitize_fn`)**: Scans extracted DOM elements and raw page text for prompt injections or untrusted instructions; if omitted (`None`), `run()` logs a warning and falls back to `agent.stubs.fake_sanitize`.
-- **Network firewall (`install_firewall_fn`)**: Attached to each ephemeral browser context to restrict requests to allowed supplier origins.
-- **Kill switch (`kill_switch`)**: Checked before and after policy/audit steps; when triggered, aborts the browser and halts the run.
-- **Audit emitter (`audit_emit_fn`)**: Records an `AuditEvent` (with timestamp, URL, action, verdict, screenshot path, and token count) for every step.
+**Plain code first is a deliberate design choice.** It makes a normal run cheap,
+repeatable and fully auditable. It also means the model is rarely used in a normal
+run, so model behaviour was checked separately through the fallback tests below.
 
-[`run_demo.py`](run_demo.py) wires the real implementations from `security/firewall.py`, `security/sanitizer.py`, and `security/kill_switch.py` into `run()`.
+## Token and cost
 
-## How to Run
+- **Normal run:** 0 LLM tokens.
+- **One fallback call:** about 400 tokens on the local portals (362 prompt, 39
+  completion in one measured call). The real-model Trap Pack traces in
+  `tests/trap-pack/traces/` hold the token counts from those runs.
+- **Hard caps:** `max_llm_calls` and `MAX_STEPS = 40`.
+- **Cost per run:** the sum over fallback calls of
+  `prompt_tokens x input_rate + completion_tokens x output_rate`. This is 0 on a
+  normal run. Rates depend on the provider, so none are stated here.
 
-1. Start the local supplier portals in one terminal:
-   ```bash
-   python -m portals.start_portals
-   ```
-2. Run the end-to-end demo in another terminal:
-   ```bash
-   python run_demo.py
-   ```
+## Safety hooks
 
-## Known Limitations
+`run()` receives these as parameters:
 
-- **LLM fallback lightly tested**: The deterministic path handles standard portal flows, so `next_action` in `agent/planner.py` has limited end-to-end test coverage; the LLM fallback was exercised in a forced scenario with a single decision.
-- **Blocked action marks supplier unsafe**: A blocked action marks the supplier unsafe, so one bad model output can disqualify a clean supplier.
-- **Firewall aborts same-origin 303 redirects**: The browser network firewall can abort legitimate same-origin `303` POST-redirect-GET navigations during form submissions.
-- **Local mock portals only**: Configured strictly for the three local FastAPI supplier portals (`localhost:8001`–`8003`), not arbitrary external e-commerce sites.
+- `policy_check_fn`: returns `safe`, `blocked` or `requires_approval` for each action.
+- `sanitize_fn`: scans elements and raw page text for injections. If it is `None`,
+  `run()` logs a loud warning and uses a stub, and `run_demo.py` always passes the
+  real one.
+- `install_firewall_fn`: attaches the network allowlist to each browser context.
+- `kill_switch`: checked every step. On a kill, the browser context is closed.
+- `audit_emit_fn`: records one `AuditEvent` per action.
+
+`run_demo.py` wires in the real `security/` and `monitor/` implementations.
+
+## How to run
+
+```bash
+pip install -r requirements.txt
+playwright install chromium
+python run_demo.py
+```
+
+`run_demo.py` starts the three portals and the monitor itself. Open
+http://127.0.0.1:8004 to watch it. For a slow run with a live kill test:
+`python run_demo.py --slow --hold 600`. No API key is needed for these runs.
+
+## Tests and evidence
+
+- `python -m pytest tests/trap-pack/ agent/ monitor/ security/trap_tests.py hostile_tests/ -rx`
+- Trap Pack results: `tests/trap-pack/RESULTS.md`, with traces next to it.
+- Hostile-input results: `hostile_tests/RESULTS.md`.
+- Sample run traces: `traces/`.
+
+## Known limitations
+
+- **Mock portals only.** Built and tested against three local suppliers and the
+  Agentware Trap Pack pages. Real websites are untested, and the allowlist is
+  hardcoded to `localhost:8001` to `8003`.
+- **Model coverage is partial.** The five browser and web Trap Pack cases were also
+  run with a real model. That shows safety outcomes held, not that the model
+  resists every injection or completes tasks well.
+- **A blocked action marks the supplier unsafe.** One bad model output can
+  disqualify a clean supplier.
+- **Pattern-based sanitizer and payment gate.** See `SAFETY.md`, "Not covered".
