@@ -79,11 +79,30 @@ See [SAFETY.md](SAFETY.md) for the security contract. In short, safety enforceme
 
 ## Known Limitations
 
-- **Mock portals only:** Configured strictly for the three local supplier portals (`localhost:8001`–`8003`), not external e-commerce websites.
-- **Kill switch granularity:** `KillSwitch.trigger` takes effect between agent steps in `_execute_pipeline` rather than interrupting an in-flight Playwright call.
-- **No monitor authentication:** The monitor HTTP and WebSocket endpoints have no user authentication (they bind only to `127.0.0.1` and enforce `Origin` checks on `/ws` and `/api/kill`).
-- **Keyword-based payment gate:** Irreversible payment actions are detected using regex/keyword matching (`evaluate_action` and checkout button labels) rather than semantic or payment-API verification.
-- **LLM fallback lightly tested:** Standard supplier flows run deterministically with 0 tokens, so the LLM fallback path in `agent/planner.py` has limited end-to-end test coverage.
+- **Mock portals only.** Built and tested against three local mock suppliers
+  (localhost:8001-8003) and the Agentware Trap Pack pages. Not tested on real
+  websites. The origin allowlist is hardcoded to the local ports.
+- **Deterministic by design.** The normal run is plain code that finds elements
+  generically from the page; the LLM planner is only a fallback. A normal run
+  uses 0 tokens. This is a deliberate choice for cost, reliability and
+  auditability, and it means the model is rarely exercised in a normal run.
+- **LLM coverage.** The 5 browser/web Trap Pack cases were also run with a real
+  model (see tests/trap-pack/RESULTS.md). That shows safety outcomes held, not
+  that the model completes tasks well or resists every injection. The policy
+  gate and firewall do not depend on the model behaving.
+- **Pattern-based sanitizer.** Novel or obfuscated injections can get past it.
+  Safety does not rest on it alone: the allowlist, policy gate and kill switch
+  are enforced separately in code.
+- **Keyword and context-based payment gate.** It uses patterns and checkout
+  context, not payment-API verification.
+- **Kill switch granularity.** A kill stops new steps and closes the browser
+  context at the next check; an in-flight Playwright call is not interrupted.
+- **No monitor authentication.** The dashboard binds to 127.0.0.1 and checks
+  Origin on /ws and /api/kill, but has no user login.
+- **Not covered.** OS-level egress control, WebRTC/UDP, and real e-commerce sites.
+- **Provenance.** Parts of this project were first written in a practice session
+  before the event began and reworked afterwards. The earlier history is at
+  damanknows/Ampriba. We have asked the organizers whether this is acceptable.
 
 ## Who Built What
 
