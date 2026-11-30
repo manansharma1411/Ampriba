@@ -1,4 +1,4 @@
-# SAFETY.md
+# SAFETY LAYER INTEGRATION
 
 Ampriba is a browser agent that compares three supplier sites, fills a cart and
 stops before paying. This document says what is enforced in code, how to watch
