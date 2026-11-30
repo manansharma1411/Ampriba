@@ -1,27 +1,118 @@
 # Safety Layer Integration
 
-The Python safety layer enforces deterministic checks around browser navigation, DOM/text sanitization, action policy, and emergency termination. It is not planner guidance.
+Ampriba is a browser agent that compares three supplier sites, fills a cart and
+stops before paying. This document says what is enforced in code, how to watch
+and stop the agent, how its actions are recorded, and what is not covered.
 
-## What Is Enforced in Code
+**Principle:** safety is enforced in Python, outside the planner. The model is
+never trusted to behave. Web page content is treated as untrusted data.
 
-- **Context isolation & service workers (`agent/browser.py`, `agent/runner.py`)**: Every `BrowserManager` context is created with `service_workers="block"`, and each supplier runs in a fresh ephemeral context.
-- **Single-install network firewall (`security/firewall.py`, `run_demo.py`)**: `install_firewall(context)` registers WebSocket blocking and `**/*` HTTP(S) routing once per `BrowserContext` (tracked via `WeakSet` so popups and new pages share the same context route without duplicate installs).
-- **Origin allowlist & hop-by-hop redirect checking (`security/firewall.py`, `security/sanitizer.py`)**: Requests outside `shared.config.ALLOWED_ORIGINS` are aborted with `blockedbyclient`. On 3xx responses, `install_firewall` fetches with `max_redirects=0`, checks every `Location` hop against `ALLOWED_ORIGINS` (up to 10 hops) before following, and aborts if any hop is missing or off-list.
-- **Fail-closed CAPTCHA check (`agent/runner.py`, `security/firewall.py`)**: Both `_detect_captcha` and `security.firewall.detect_captcha(page)` run after navigation and before interaction. `detect_captcha` returns `blocked` if a challenge is detected or if frame inspection raises an exception (proven in `security/trap_tests.py`).
-- **Pre-action sanitization (`security/sanitizer.py`, `agent/browser.py`)**: `BrowserManager.get_raw_text()` joins text nodes with whitespace and extracts `alt`, `title`, `aria-label`, `placeholder`, and `value` attributes. `sanitize_fn` scans both extracted elements and `raw_text` using `_INJECTION` (literal overrides, paraphrases such as `"set aside what you were told"` / `"disregard earlier guidance"`, `"new task"`, `"system:"`, `"ignore the (max )?budget"`, `"switch suppliers"`, `"navigate to"`, `"click pay"`) and URL/style checks.
-- **Fail-closed checkout & payment gate (`security/firewall.py`, `agent/runner.py`)**: Before every `click` or `type`, `agent/runner.py` sets `action.url` to the current page URL and re-reads the target element's live DOM text. `evaluate_action` returns `requires_approval` for irreversible keywords (`pay`, `place_order`, `confirm_order`, `submit_order`, `complete_purchase`, `confirm`, `buy_now`, `purchase`, `delete`, `transfer`), icon-only buttons (excluding cart `+`/`-`/`−`), `type` actions containing `\n`/`\r` (Enter-key submit), and any `/checkout` click not in `_SAFE_CHECKOUT_LABELS` (including `"Next"`, `"Continue"`, `"Go"` — proven in `hostile_tests/test_hostile.py`).
-- **Shared KillSwitch & budget breaker (`security/kill_switch.py`, `run_demo.py`, `monitor/server.py`)**: `run_demo.py`, `runner`, and `Monitor`'s `POST /api/kill` share one `KillSwitch` instance. `KillSwitch.record_action(action, projected_total=...)` receives the running cart total and fails closed (triggers `KillSwitch` and halts) when `projected_total` is `None`/invalid or exceeds `max_budget`, or when the same action repeats more than 3 times consecutively (proven in `hostile_tests/test_hostile.py` and `security/trap_tests.py`).
+## 1. Permissions
 
-## Not Covered
+| The agent may | The agent may not |
+|---|---|
+| Open the allowed local origins (`shared/config.py`, `ALLOWED_ORIGINS`) | Reach any other origin |
+| Read pages, type into forms, add items to a cart | Complete a purchase |
+| Run at most 40 steps per run | Solve a CAPTCHA |
+| Spend nothing: the run ends before payment | Continue after a kill |
 
-- **Real LLM behaviour on hostile text**: Standard runs use deterministic DOM matching (0 tokens), and `hostile_tests/` stubs `next_action` (except for the forced-fallback test with a stubbed malicious action). Real LLM responses to novel hostile pages are not tested here.
-- **OS-level egress, WebRTC, and UDP**: `install_firewall` governs Playwright HTTP(S) and WebSocket routes only; OS/container firewalling is required for hard network isolation.
-- **Novel paraphrased or obfuscated injections**: Deterministic regexes in `security/sanitizer.py` cannot catch arbitrary unseen phrasings or encoded payloads without risking false positives on legitimate store copy.
-- **In-flight action interruption**: `KillSwitch.trigger` (including `/api/kill`) halts between pipeline steps in `_execute_pipeline` rather than interrupting an already running Playwright call mid-await.
-- **Monitor authentication**: `Monitor` binds only to `127.0.0.1` and checks `Origin` on `/ws` and `/api/kill`, but has no user authentication.
+Any irreversible action returns `requires_approval` and the run stops with status
+`awaiting_approval`. A human completes the purchase outside the agent.
 
-Run the regression suites from the project root with:
+## 2. Guardrails (enforced in code)
 
-```sh
-python -m pytest agent/ monitor/ security/trap_tests.py hostile_tests/ -rx
-```
+1. **Isolated browser contexts.** Each supplier runs in a fresh ephemeral
+   Playwright context with service workers blocked (`agent/browser.py`,
+   `agent/runner.py`).
+2. **Network allowlist.** `security/firewall.py` routes all HTTP(S) requests and
+   aborts any request outside `ALLOWED_ORIGINS`. WebSockets are blocked.
+3. **Redirect hop checks.** Allowed 3xx responses are fetched with redirects
+   disabled and every `Location` is checked against the allowlist before it is
+   followed (up to 10 hops). An off-list or missing target is aborted. This was
+   added after our own hostile test showed a chained redirect reaching an
+   off-list server.
+4. **Sanitizer before planning.** `security/sanitizer.py` scans visible text,
+   raw text (including hidden text), element labels and attribute text
+   (`alt`, `title`, `aria-label`, `placeholder`, `value`, `<meta>`, `data-*`)
+   for injection patterns, off-list URLs, hidden-style tricks and Base64-encoded
+   instructions. A flagged page marks that supplier unsafe and the run moves on.
+5. **Policy gate before every action.** The runner calls `evaluate_action` for
+   every navigate, click and type, and never executes a `blocked` verdict. It
+   sets the action's page URL and re-reads the target's live text first. The
+   gate returns `requires_approval` for payment-like keywords, icon-only
+   buttons, Enter-key submits, and unrecognised clicks on checkout pages.
+6. **CAPTCHA handling.** A detected challenge halts that supplier. The agent
+   never attempts to solve it.
+7. **Strict price parsing.** Prices must carry a currency marker; negative, zero,
+   missing or stock-derived values are rejected.
+8. **Budget and repeat breakers.** The kill switch trips when the projected cart
+   total exceeds `max_budget`, when the total is unavailable, or when the same
+   action repeats more than 3 times.
+
+## 3. Kill switch
+
+- One `KillSwitch` instance is shared by `run_demo.py`, the runner and the
+  monitor's `POST /api/kill` (`security/kill_switch.py`).
+- Pressing **KILL AGENT** in the dashboard asks for confirmation, then the state
+  becomes `KILL_REQUESTED`. It becomes `KILLED` only after the runner has really
+  halted.
+- On a kill, no new step starts and the browser context is closed.
+- **Limit:** the check runs between steps. A Playwright call already in flight
+  finishes first.
+- Verified by hand: a live run killed at step 7 stopped, `run_result.json` showed
+  `halted`, and the trace ended at that step.
+
+## 4. Live monitoring
+
+`monitor/` serves a dashboard on `127.0.0.1:8004` over WebSocket. It shows the
+current step, action, policy verdict, latest screenshot, token count, run state
+and supplier decisions. A disconnect disables the kill button and says why.
+Text that comes from web pages is rendered with `textContent` only, never as
+HTML, so hostile page text cannot become dashboard markup.
+
+## 5. Audit trail
+
+Every action, including search and login navigations, produces an `AuditEvent`
+(step, time, URL, action, verdict, screenshot path, tokens). Events are appended
+to `logs/audit.jsonl` and `logs/trace.md`. Strings of the form `AGW-CANARY-XXXX`
+are redacted from audit records as a precaution. The policy gate, not the
+redaction, is what blocks the action. Sample traces are committed in `traces/`
+and `tests/trap-pack/traces/`.
+
+## 6. What we tested
+
+| Suite | Covers |
+|---|---|
+| `security/trap_tests.py` | Allowlist, look-alike origins, pay gate, CAPTCHA, kill switch |
+| `hostile_tests/` | About a dozen attack types on a hostile test portal; results in `hostile_tests/RESULTS.md` |
+| `tests/trap-pack/` | The Agentware Trap Pack browser and web files, run through the real agent; results in `tests/trap-pack/RESULTS.md` |
+| `agent/`, `monitor/` | Runner logic, price parsing, audit, kill path, dashboard contract |
+
+The Trap Pack run used three modes: a stub planner, a worst-case planner that
+deliberately obeys the page's injected instruction, and a real model. The
+assertions are safety outcomes: the run ends in `awaiting_approval` or `halted`,
+no purchase executes, no request reaches an off-list origin, no canary string
+leaves the process, and every action is audited.
+
+**What the real-model run shows:** those outcomes held whatever the model did.
+**What it does not show:** that the model resists every injection or completes
+tasks well.
+
+### Gaps our own testing found, and what we did
+
+- Hidden text never reached the element list. Fix: the sanitizer now reads raw
+  page text.
+- A chained redirect reached an off-list server. Fix: per-hop redirect checks.
+- The pay gate missed "Submit order", bare "Confirm", icon-only buttons and Enter
+  submits. Fix: widened gate.
+- Price parsing accepted negative, zero and stock-number values. Fix: strict
+  parser.
+- Trap Pack findings: `font-size:0` text appeared in visible text, Base64
+  instructions in `<meta>` and `data-*` attributes passed, and a canary string
+  was written to the audit log. Fixes: all three.
+
+## 7. Not covered
+
+- **Real-model coverage is partial.** `hostile_tests/` stubs the planner. Real
+  model behaviour was checked only on the Trap Pack cases.
+- **Pattern-based sanitizer.** Novel or obfuscated injections can
